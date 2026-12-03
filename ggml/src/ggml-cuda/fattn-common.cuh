@@ -1221,6 +1221,36 @@ void launch_fattn(
             }
         }
 
+#if defined(GGML_USE_HIP)
+        // the queue's scratch is sized on the largest dispatch and stays (HSA_NO_SCRATCH_RECLAIM=1): ggml_cuda_prime_queues
+        // reserved it on the reserve graph at the model's load, and the expert cache took the memory that was left. The
+        // depth of the context raises ntiles_KV and with it parallel_blocks, over the reserved dispatch: on a host with
+        // nothing free the runtime cannot grow the scratch, and its queue aborts (HSA_STATUS_ERROR_OUT_OF_RESOURCES,
+        // "Available Free mem : 0 MB") at whatever dispatch comes next. The kernel merges any number of parts through
+        // dst_tmp: cap the block count at the lanes the prime reserved
+        if (ctx.primed_lanes > 0) {
+            cudaFuncAttributes attr = {};
+            const size_t priv = cudaFuncGetAttributes(&attr, (const void *) fattn_kernel) == cudaSuccess
+                ? (size_t) attr.localSizeBytes : 0;
+            if (priv > 0) {
+                const size_t bytes_primed = ctx.primed_private * ctx.primed_lanes;
+                const size_t per_block = size_t(ntiles_x)*ntiles_z_gqa*K->ne[2]*Q->ne[3]
+                                       * block_dim.x*block_dim.y*block_dim.z * priv;
+                if (per_block > 0 && size_t(parallel_blocks) > bytes_primed / per_block) {
+                    static bool said = false;
+                    if (!said) {
+                        said = true;
+                        GGML_LOG_INFO("%s: the attention of %d KV-parallel blocks needs more queue scratch (%zu B) than "
+                                "the reserved %zu B: capped at %zu blocks (the deeper the context, the closer to 1)\n",
+                                __func__, parallel_blocks, per_block*size_t(parallel_blocks), bytes_primed,
+                                size_t(parallel_blocks)/ (bytes_primed / per_block ? bytes_primed / per_block : 1));
+                    }
+                    parallel_blocks = std::max(1, (int) (bytes_primed / per_block));
+                }
+            }
+        }
+#endif
+
         blocks_num.x = ntiles_x;
         blocks_num.y = parallel_blocks;
         blocks_num.z = ntiles_z_gqa*K->ne[2]*Q->ne[3];

@@ -1174,10 +1174,25 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     CUDA_CHECK(cudaStreamSynchronize(st));
 }
 
+#if defined(GGML_USE_HIP)
+static bool ggml_cuda_host_copy_bounce_to_host(char * dst, size_t dpitch, const char * src, size_t spitch,
+                                               size_t width, size_t height, void * stream_v);
+#endif
+
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     cudaStream_t st = ggml_cuda_once_stream(ctx->device);
+#if defined(GGML_USE_HIP)
+    // a pageable destination through the bounce ring, as the copies from the model file's mapping: ROCclr stages such
+    // a copy on the one command ring, and the speculative checkpoints save their KV rows this way on every drafting
+    // step, until the staging allocations of a memory-tight host end in HSA_STATUS_ERROR_OUT_OF_RESOURCES; done when
+    // it returns, like the memcpy below
+    ggml_cuda_set_device(ctx->device);
+    if (ggml_cuda_host_copy_bounce_to_host((char *) data, 0, (const char *) tensor->data + offset, 0, size, 1, st)) {
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, st));
     CUDA_CHECK(cudaStreamSynchronize(st));
 }
@@ -3748,6 +3763,60 @@ static void ggml_cuda_host_bounce_wait(cudaEvent_t event) {
     }
 }
 
+// the ring's buffers, created by the first copy through it
+static bool ggml_cuda_host_bounce_init(ggml_cuda_host_bounce & b) {
+    if (b.host) {
+        return true;
+    }
+    const size_t bytes = (size_t) ggml_cuda_host_bounce_slots * ggml_cuda_host_bounce_bytes;
+    if (hipHostMalloc((void **) &b.host, bytes, hipHostMallocPortable | hipHostMallocCoherent) != hipSuccess ||
+        !b.host || !(b.dev = ggml_cuda_pinned_device_ptr(b.host))) {
+        (void) hipGetLastError();
+        b.host = nullptr;
+        return false;
+    }
+    for (int i = 0; i < ggml_cuda_host_bounce_slots; ++i) {
+        if (cudaEventCreateWithFlags(&b.done[i], cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            for (int j = 0; j < i; ++j) {
+                (void) cudaEventDestroy(b.done[j]);
+                b.done[j] = nullptr;
+            }
+            b.host = nullptr;
+            return false;
+        }
+    }
+    if (hipStreamCreate(&b.stream) != hipSuccess ||
+        cudaEventCreateWithFlags(&b.entry, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        for (int i = 0; i < ggml_cuda_host_bounce_slots; ++i) {
+            (void) cudaEventDestroy(b.done[i]);
+            b.done[i] = nullptr;
+        }
+        b.entry = nullptr;
+        b.host = nullptr;
+        return false;
+    }
+    return true;
+}
+
+// The ring's kernels work from their own stream, so they must first wait for what the caller's stream queued before
+// the copy: without it they overwrote memory still being read: a prefill ring entry (its copy stream had waited for
+// the group that reads it last) or a prefetch slot (the previous layer's kernels): on an RX 7800 XT under Windows,
+// where every expert is copied from the mapping, 100k-token prompts answered "!!!!..." and generation at that depth
+// fell from ~67 to ~42 t/s with the MTP draft's acceptance from 0.77 to 0.15. A capturing caller cannot hand an event
+// to another stream: its copy stays with cudaMemcpyAsync
+static bool ggml_cuda_host_bounce_barrier(ggml_cuda_host_bounce & b, cudaStream_t stream) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    CUDA_CHECK(cudaEventRecord(b.entry, stream));
+    CUDA_CHECK(cudaStreamWaitEvent(b.stream, b.entry, 0));
+    return true;
+}
+
 // copies rows of 'width' bytes (strided in src and dst) from pageable host memory; true when done.
 // Small copies stay with cudaMemcpyAsync, whose staged path returns
 bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, size_t spitch,
@@ -3764,51 +3833,11 @@ bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, siz
     }
     ggml_cuda_host_bounce & b = g_host_bounce[device];
     std::lock_guard<std::mutex> lock(b.mu);
-    if (!b.host) {
-        const size_t bytes = (size_t) ggml_cuda_host_bounce_slots * ggml_cuda_host_bounce_bytes;
-        if (hipHostMalloc((void **) &b.host, bytes, hipHostMallocPortable | hipHostMallocCoherent) != hipSuccess ||
-            !b.host || !(b.dev = ggml_cuda_pinned_device_ptr(b.host))) {
-            (void) hipGetLastError();
-            b.host = nullptr;
-            return false;
-        }
-        for (int i = 0; i < ggml_cuda_host_bounce_slots; ++i) {
-            if (cudaEventCreateWithFlags(&b.done[i], cudaEventDisableTiming) != cudaSuccess) {
-                (void) cudaGetLastError();
-                for (int j = 0; j < i; ++j) {
-                    (void) cudaEventDestroy(b.done[j]);
-                    b.done[j] = nullptr;
-                }
-                b.host = nullptr;
-                return false;
-            }
-        }
-        if (hipStreamCreate(&b.stream) != hipSuccess ||
-            cudaEventCreateWithFlags(&b.entry, cudaEventDisableTiming) != cudaSuccess) {
-            (void) cudaGetLastError();
-            for (int i = 0; i < ggml_cuda_host_bounce_slots; ++i) {
-                (void) cudaEventDestroy(b.done[i]);
-                b.done[i] = nullptr;
-            }
-            b.entry = nullptr;
-            b.host = nullptr;
-            return false;
-        }
+    if (!ggml_cuda_host_bounce_init(b)) {
+        return false;
     }
-    // The kernels write dst from their own stream, so they must first wait for what the caller's stream queued before
-    // this copy: a cudaMemcpyAsync on that stream did. Without it they overwrote memory still being read: a prefill ring
-    // entry (its copy stream had waited for the group that reads it last) or a prefetch slot (the previous layer's
-    // kernels): on an RX 7800 XT under Windows, where every expert is copied from the mapping, 100k-token prompts
-    // answered "!!!!..." and generation at that depth fell from ~67 to ~42 t/s with the MTP draft's acceptance from 0.77
-    // to 0.15. A capturing caller cannot hand an event to another stream: its copy stays with cudaMemcpyAsync
-    {
-        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        CUDA_CHECK(cudaEventRecord(b.entry, stream));
-        CUDA_CHECK(cudaStreamWaitEvent(b.stream, b.entry, 0));
+    if (!ggml_cuda_host_bounce_barrier(b, stream)) {
+        return false;
     }
     const bool flat = height <= 1 || (dpitch == width && spitch == width);
     const size_t total = flat ? width * height : 0;
@@ -3836,6 +3865,67 @@ bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, siz
         CUDA_CHECK(cudaEventRecord(b.done[slot], b.stream));
         // the caller's stream: its consumers (a graph, a prefetch slot's ready event) read the copy
         CUDA_CHECK(cudaStreamWaitEvent(stream, b.done[slot], 0));
+        off += flat ? ggml_cuda_host_bounce_bytes : rows;
+    }
+    return true;
+}
+
+// the same ring to a pageable host destination: a kernel moves the rows into a pinned slot (the compute engine, the
+// ring never sees it), the CPU empties the slot; done when the call returns. A pageable cudaMemcpyAsync to the host
+// is staged by ROCclr through internal pinned buffers whose chunks wait on the one command ring: the speculative
+// checkpoints save their KV rows that way, every drafting step, and on a memory-tight host the runtime's staging
+// allocations end in HSA_STATUS_ERROR_OUT_OF_RESOURCES on whatever dispatch the ring takes next
+static bool ggml_cuda_host_copy_bounce_to_host(char * dst, size_t dpitch, const char * src, size_t spitch,
+                                               size_t width, size_t height, void * stream_v) {
+    cudaStream_t stream = (cudaStream_t) stream_v;
+    if (width == 0 || height == 0 || width * height <= ggml_cuda_host_copy_kernel_min ||
+        !ggml_cuda_host_ptr_pageable(dst)) {
+        return false;
+    }
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    ggml_cuda_host_bounce & b = g_host_bounce[device];
+    std::lock_guard<std::mutex> lock(b.mu);
+    if (!ggml_cuda_host_bounce_init(b)) {
+        return false;
+    }
+    // the kernels read src from their own stream: they must wait for the caller's earlier work that wrote it
+    if (!ggml_cuda_host_bounce_barrier(b, stream)) {
+        return false;
+    }
+    const bool flat = height <= 1 || (dpitch == width && spitch == width);
+    const size_t total = flat ? width * height : 0;
+    for (size_t off = 0; flat ? off < total : off < height; ) {
+        const int slot = b.next;
+        b.next = (b.next + 1) % ggml_cuda_host_bounce_slots;
+        ggml_cuda_host_bounce_wait(b.done[slot]);   // the slot's previous copy
+        char * s = (char *) b.dev + (size_t) slot * ggml_cuda_host_bounce_bytes;
+        const char * d = flat ? src + off : src + off * spitch;
+        size_t n = 0, rows = 0;
+        if (flat) {
+            n = std::min(total - off, ggml_cuda_host_bounce_bytes);
+            k_ggml_cuda_host_copy<<<ggml_cuda_host_copy_kernel_blocks, 256, 0, b.stream>>>(d, s, n);
+        } else {
+            rows = std::min(height - off, std::max<size_t>(1, ggml_cuda_host_bounce_bytes / width));
+            k_ggml_cuda_host_copy_rows<<<ggml_cuda_host_copy_kernel_blocks, 256, 0, b.stream>>>(
+                d, s, width, spitch, width, rows);   // the slot's rows packed
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaEventRecord(b.done[slot], b.stream));
+        // what the caller's stream queues next may write src: it waits for the slot's kernel having read it
+        CUDA_CHECK(cudaStreamWaitEvent(stream, b.done[slot], 0));
+        ggml_cuda_host_bounce_wait(b.done[slot]);   // the slot's bytes are on the host side
+        if (flat) {
+            memcpy(dst + off, b.host + (size_t) slot * ggml_cuda_host_bounce_bytes, n);
+        } else {
+            for (size_t i = 0; i < rows; i++) {
+                memcpy(dst + (off + i) * dpitch, b.host + (size_t) slot * ggml_cuda_host_bounce_bytes + i * width,
+                       width);
+            }
+        }
         off += flat ? ggml_cuda_host_bounce_bytes : rows;
     }
     return true;
